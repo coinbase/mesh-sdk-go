@@ -412,6 +412,50 @@ func assertNotCanceled(t *testing.T, args mock.Arguments) {
 	assert.NoError(t, err.Err())
 }
 
+func TestSyncRangeStopsFetchersOnHandlerError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	helper := &mocks.Helper{}
+	handler := &mocks.Handler{}
+	s := New(networkIdentifier, helper, handler, cancel, WithMaxConcurrency(2))
+	zero, one := int64(0), int64(1)
+	first := createBlocks(0, 0, "")[0]
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	handlerErr := errors.New("failed to store block")
+
+	helper.On("Block", mock.Anything, networkIdentifier, &types.PartialBlockIdentifier{
+		Index: &zero,
+	}).Return(first, nil).Once()
+	helper.On("Block", mock.Anything, networkIdentifier, &types.PartialBlockIdentifier{
+		Index: &one,
+	}).Run(func(args mock.Arguments) {
+		close(started)
+		<-args.Get(0).(context.Context).Done()
+		close(stopped)
+	}).Return(nil, context.Canceled).Once()
+
+	handler.On("BlockSeen", mock.Anything, first).Return(nil).Once()
+	handler.On("BlockAdded", ctx, first).Run(func(mock.Arguments) {
+		// Fail while a second fetch is in flight.
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Error("second fetch did not start")
+		}
+	}).Return(handlerErr).Once()
+
+	err := s.syncRange(ctx, 1)
+	assert.ErrorIs(t, err, handlerErr)
+	assert.NoError(t, ctx.Err())
+	select {
+	case <-stopped:
+	default:
+		t.Error("syncRange returned with a fetch still running")
+	}
+}
+
 func TestSync_NoReorg(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 

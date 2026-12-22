@@ -654,12 +654,14 @@ func (s *Syncer) syncRange(
 	// return immediately if the context is canceled).
 	//
 	// Source: https://godoc.org/golang.org/x/sync/errgroup
-	g, pipelineCtx := errgroup.WithContext(ctx)
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+	g, pipelineCtx := errgroup.WithContext(fetchCtx)
 	g.Go(func() error {
 		return s.addBlockIndices(pipelineCtx, blockIndices, s.nextIndex, endIndex)
 	})
 
-	for j := int64(0); j < s.concurrency; j++ {
+	for j := int64(0); j < startingConcurrency; j++ {
 		g.Go(func() error {
 			return s.fetchBlocks(pipelineCtx, s.network, blockIndices, fetchedBlocks)
 		})
@@ -680,6 +682,10 @@ func (s *Syncer) syncRange(
 		fetchedBlocks,
 		endIndex,
 	); err != nil {
+		// No one is receiving results anymore. Stop the index producer and
+		// fetchers before returning the sequencing error to the caller.
+		cancelFetch()
+		_ = g.Wait()
 		err = fmt.Errorf(
 			"failed to sequence block range %d-%d: %w%s",
 			s.nextIndex,
